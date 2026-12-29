@@ -1,6 +1,16 @@
 package ir.dicode.configchecker
 
 import android.content.Context
+import android.app.Activity
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
+import android.net.VpnService
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.border
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.ui.text.style.TextAlign
+import kotlinx.coroutines.delay
 import android.content.SharedPreferences
 import android.graphics.Typeface
 import androidx.compose.foundation.lazy.LazyColumn
@@ -76,6 +86,7 @@ private enum class Page(val title: String) {
 
 private data class SettingsState(
     val perChannelLimit: Int = 20,
+    val perSubLimit: Int = 20,
     val fetchWorkers: Int = 8,
     val attempts: Int = 2,
     val minSuccess: Int = 1,
@@ -118,13 +129,13 @@ class MainActivity : ComponentActivity() {
 }
 
 private fun loadSettings(p: SharedPreferences) = SettingsState().let { d -> SettingsState(
-    p.getInt("limit", d.perChannelLimit), p.getInt("workers", d.fetchWorkers), p.getInt("attempts", d.attempts),
+    p.getInt("limit", d.perChannelLimit), p.getInt("subLimit", d.perSubLimit), p.getInt("workers", d.fetchWorkers), p.getInt("attempts", d.attempts),
     p.getInt("minSuccess", d.minSuccess), p.getString("url", d.checkUrl)!!, p.getString("tag", d.tagPrefix)!!,
     p.getBoolean("rename", d.renameNames), p.getBoolean("configs", d.checkConfigs),
     p.getBoolean("proxies", d.checkProxies), p.getBoolean("tcp", d.tcpPrefilter)) }
 
 private fun saveSettings(p: SharedPreferences, s: SettingsState) = p.edit()
-    .putInt("limit", s.perChannelLimit).putInt("workers", s.fetchWorkers).putInt("attempts", s.attempts)
+    .putInt("limit", s.perChannelLimit).putInt("subLimit", s.perSubLimit).putInt("workers", s.fetchWorkers).putInt("attempts", s.attempts)
     .putInt("minSuccess", s.minSuccess).putString("url", s.checkUrl).putString("tag", s.tagPrefix)
     .putBoolean("rename", s.renameNames).putBoolean("configs", s.checkConfigs)
     .putBoolean("proxies", s.checkProxies).putBoolean("tcp", s.tcpPrefilter).apply()
@@ -137,31 +148,42 @@ private fun DicodeApp() {
     val prefs = remember { context.getSharedPreferences("dicode", Context.MODE_PRIVATE).also { dark = it.getBoolean("dark", true) } }
     var page by rememberSaveable { mutableStateOf(Page.Dashboard) }
     var settings by remember { mutableStateOf(loadSettings(prefs)) }
-    var channels by remember { mutableStateOf(prefs.getString("channels", DEFAULT_CHANNELS)!!.lines().filter { it.isNotBlank() }) }
+    var sources by remember { mutableStateOf(prefs.getString("channels", DEFAULT_CHANNELS)!!.lines().filter { it.isNotBlank() }) }
     var collected by remember { mutableStateOf<List<Candidate>>(emptyList()) }
     var results by remember { mutableStateOf<List<CheckResult>>(emptyList()) }
     var files by remember { mutableStateOf<List<File>>(emptyList()) }
-    var log by remember { mutableStateOf("") }
-    var status by remember { mutableStateOf("آماده") }
-    var progress by remember { mutableFloatStateOf(0f) }
+    var logs by remember { mutableStateOf(listOf<String>()) }
+    var error by remember { mutableStateOf("") }
+    var done by remember { mutableIntStateOf(0) }
+    var total by remember { mutableIntStateOf(0) }
+    var good by remember { mutableIntStateOf(0) }
+    var testing by remember { mutableStateOf(false) }
+    var vpn by remember { mutableStateOf(false) }
     var job by remember { mutableStateOf<Job?>(null) }
     val busy = job != null
 
+    LaunchedEffect(Unit) {
+        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+        while (true) {
+            vpn = cm.getNetworkCapabilities(cm.activeNetwork)?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true
+            delay(1000)
+        }
+    }
+    DisposableEffect(busy) { view.keepScreenOn = busy; onDispose { view.keepScreenOn = false } }
+    fun kick() { context.startService(Intent(context, VpnKickService::class.java).setAction(VpnKickService.ACTION_DISCONNECT_ACTIVE_VPN)) }
+    val permission = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { if (it.resultCode == Activity.RESULT_OK) kick() }
+    fun disconnect() { val ask = VpnService.prepare(context); if (ask != null) permission.launch(ask) else kick() }
     fun run(block: suspend () -> Unit) {
-        progress = 0f
+        done = 0; total = 0; good = 0; error = ""; logs = emptyList()
         job = scope.launch {
             try { block() }
-            catch (e: CancellationException) { status = "متوقف شد"; throw e }
-            catch (e: Exception) { status = "خطا: ${e.message}" }
+            catch (e: CancellationException) { error = "عملیات متوقف شد"; throw e }
+            catch (e: Exception) { error = "خطا: ${e.message}" }
             finally { job = null }
         }
     }
-    fun step(done: Int, total: Int, title: String, msg: String) {
-        progress = if (total == 0) 0f else done.toFloat() / total
-        status = "$title: $done از $total"
-        log = (log.lines().takeLast(60) + msg).joinToString("\n")
-    }
-    DisposableEffect(busy) { view.keepScreenOn = busy; onDispose { view.keepScreenOn = false } }
+    fun step(d: Int, t: Int, msg: String) { done = d; total = t; if (msg.startsWith("OK")) good++; logs = (logs + msg).takeLast(40) }
+    fun reset() { collected = emptyList(); results = emptyList(); files = emptyList(); logs = emptyList(); error = "" }
 
     val font = remember { FontFamily(Typeface.createFromAsset(context.assets, "Vazirmatn-Regular.ttf")) }
     val type = Typography().run { copy(
@@ -178,15 +200,11 @@ private fun DicodeApp() {
                 containerColor = Bg,
                 contentWindowInsets = WindowInsets.safeDrawing,
                 topBar = {
-                    Row(Modifier.statusBarsPadding().padding(16.dp).fillMaxWidth()
-                        .background(Brush.linearGradient(listOf(Color(0xFF2563EB), Color(0xFF7C3AED))), RoundedCornerShape(22.dp))
-                        .padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
-                        Column(Modifier.weight(1f)) {
-                            Text("Dicode Config Checker", color = Color.White, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
-                            Text(if (busy) "در حال اجرا…" else "${channels.size} کانال ذخیره شده", color = Color.White, style = MaterialTheme.typography.labelMedium)
-                        }
+                    Row(Modifier.statusBarsPadding().fillMaxWidth().padding(horizontal = 20.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Text(page.title, color = Text, style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
+                        Chip(if (vpn) "VPN روشن" else "VPN خاموش", if (vpn) Good else Muted)
                         IconButton(onClick = { dark = !dark; prefs.edit().putBoolean("dark", dark).apply() }) {
-                            Icon(painterResource(R.drawable.ic_theme), "تغییر تم", tint = Color.White)
+                            Icon(painterResource(R.drawable.ic_theme), "تغییر تم", tint = Text)
                         }
                     }
                 },
@@ -207,39 +225,68 @@ private fun DicodeApp() {
                 Box(Modifier.fillMaxSize().padding(padding)) {
                     when (page) {
                         Page.Dashboard -> Screen {
-                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                Metric("دریافت", collected.size, Accent, Modifier.weight(1f))
-                                Metric("سالم", results.count { it.ok }, Good, Modifier.weight(1f))
-                                Metric("ناموفق", results.count { !it.ok }, Bad, Modifier.weight(1f))
-                            }
-                            Panel {
-                                Text(status, color = Text, fontWeight = FontWeight.Bold)
-                                LinearProgressIndicator(progress = { progress }, modifier = Modifier.fillMaxWidth().height(8.dp))
-                                if (busy) OutlinedButton(onClick = { job?.cancel() }, modifier = Modifier.fillMaxWidth()) { Text("توقف") }
-                                else {
-                                    Button(enabled = channels.isNotEmpty(), modifier = Modifier.fillMaxWidth(), onClick = {
-                                        collected = emptyList(); results = emptyList(); files = emptyList(); log = ""
-                                        run {
-                                            collected = collectAll(channels, settings) { d, t, m -> step(d, t, "دریافت", m) }
-                                            status = "${collected.size} مورد دریافت شد. VPN را قطع کنید و تست را بزنید"
-                                        }
-                                    }) { Text("۱. دریافت کانفیگ‌ها") }
-                                    Button(enabled = collected.isNotEmpty(), modifier = Modifier.fillMaxWidth(), onClick = {
-                                        results = emptyList(); files = emptyList()
-                                        run {
-                                            results = testAll(collected, settings) { d, t, m -> step(d, t, "تست", m) }
-                                            files = writeOutputs(context.getExternalFilesDir(null)!!, results, settings)
-                                            status = "تست تمام شد؛ خروجی‌ها آماده‌اند"
-                                        }
-                                    }) { Text("۲. تست و ساخت خروجی") }
+                            if (error.isNotEmpty()) Panel { Text(error, color = Bad) }
+                            if (busy) {
+                                Panel {
+                                    Ring(done, total, if (testing) "در حال تست کانفیگ‌ها" else "در حال دریافت از منابع")
+                                    if (testing) Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        Metric("سالم", good, Good, Modifier.weight(1f))
+                                        Metric("ناموفق", done - good, Bad, Modifier.weight(1f))
+                                    } else logs.takeLast(4).forEach { Text(it, color = Muted, style = MaterialTheme.typography.bodySmall) }
+                                    OutlinedButton(onClick = { job?.cancel() }, modifier = Modifier.fillMaxWidth()) { Text("توقف") }
                                 }
+                            } else if (results.isNotEmpty()) {
+                                Panel {
+                                    Title("تست تمام شد")
+                                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        Metric("سالم", results.count { it.ok }, Good, Modifier.weight(1f))
+                                        Metric("ناموفق", results.count { !it.ok }, Bad, Modifier.weight(1f))
+                                        Metric("تست واقعی", results.count { it.tester == "core-http" }, Accent, Modifier.weight(1f))
+                                    }
+                                    BigButton("دیدن کانفیگ‌های سالم") { page = Page.Configs }
+                                    BigButton("دیدن پروکسی‌های سالم") { page = Page.Proxies }
+                                    files.firstOrNull()?.let { f -> OutlinedButton(onClick = { share(context, f) }, modifier = Modifier.fillMaxWidth()) { Text("اشتراک خروجی") } }
+                                    TextButton(onClick = { reset() }, modifier = Modifier.fillMaxWidth()) { Text("شروع از ابتدا") }
+                                }
+                            } else if (collected.isNotEmpty()) {
+                                Panel {
+                                    Title("${collected.size} مورد پیدا شد")
+                                    if (vpn) {
+                                        Text("برای تست دقیق، حالا VPN را قطع کنید.", color = Muted)
+                                        BigButton("قطع VPN") { disconnect() }
+                                    } else Text("VPN خاموش است؛ آماده‌ی تست.", color = Good)
+                                    BigButton("شروع تست", !vpn) {
+                                        testing = true
+                                        run {
+                                            results = testAll(collected, settings) { d, t, m -> step(d, t, m) }
+                                            files = writeOutputs(context.getExternalFilesDir(null)!!, results, settings)
+                                        }
+                                    }
+                                    TextButton(onClick = { reset() }, modifier = Modifier.fillMaxWidth()) { Text("شروع از ابتدا") }
+                                }
+                            } else {
+                                Panel {
+                                    Title("دریافت کانفیگ‌ها")
+                                    Text("اول VPN را روشن کنید تا کانال‌ها و ساب‌لینک‌ها باز شوند.", color = Muted)
+                                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        Metric("کانال", sources.count { !isSub(it) }, Accent, Modifier.weight(1f))
+                                        Metric("ساب‌لینک", sources.count { isSub(it) }, Accent, Modifier.weight(1f))
+                                    }
+                                    BigButton("شروع دریافت", sources.isNotEmpty()) {
+                                        testing = false
+                                        run {
+                                            collected = collectAll(sources, settings) { d, t, m -> step(d, t, m) }
+                                            if (collected.isEmpty()) error = "چیزی پیدا نشد. VPN و منابع را بررسی کنید."
+                                        }
+                                    }
+                                }
+                                if (logs.isNotEmpty()) Panel { logs.forEach { Text(it, color = Muted, style = MaterialTheme.typography.bodySmall) } }
                             }
-                            if (log.isNotEmpty()) Panel { Text(log, color = Muted, style = MaterialTheme.typography.bodySmall) }
                         }
-                        Page.Channels -> ChannelsPage(channels) { channels = it; prefs.edit().putString("channels", it.joinToString("\n")).apply() }
+                        Page.Channels -> ChannelsPage(sources) { sources = it; prefs.edit().putString("channels", it.joinToString("\n")).apply() }
                         Page.Settings -> SettingsPage(settings) { settings = it; saveSettings(prefs, it) }
-                        Page.Configs -> OutputPage(results.filter { !it.item.proxy }, files.firstOrNull { it.name == "sub.txt" }, context)
-                        Page.Proxies -> OutputPage(results.filter { it.item.proxy }, files.firstOrNull { it.name == "proxy.txt" }, context)
+                        Page.Configs -> OutputPage(results.filter { it.ok && !it.item.proxy }, context)
+                        Page.Proxies -> OutputPage(results.filter { it.ok && it.item.proxy }, context)
                     }
                 }
             }
@@ -249,91 +296,134 @@ private fun DicodeApp() {
 
 @Composable private fun Screen(content: @Composable ColumnScope.() -> Unit) = Column(
     Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 8.dp),
+    verticalArrangement = Arrangement.spacedBy(14.dp), content = content)
+
+@Composable private fun Panel(content: @Composable ColumnScope.() -> Unit) = Column(
+    Modifier.fillMaxWidth().background(Card, RoundedCornerShape(24.dp)).border(1.dp, Muted.copy(alpha = .15f), RoundedCornerShape(24.dp)).padding(18.dp),
     verticalArrangement = Arrangement.spacedBy(12.dp), content = content)
 
+@Composable private fun Title(value: String) = Text(value, color = Text, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+
+@Composable private fun Chip(label: String, color: Color) = Text(label, color = color, style = MaterialTheme.typography.labelMedium,
+    modifier = Modifier.background(color.copy(alpha = .14f), CircleShape).padding(horizontal = 12.dp, vertical = 5.dp))
+
+@Composable private fun BigButton(label: String, enabled: Boolean = true, onClick: () -> Unit) =
+    Button(onClick, Modifier.fillMaxWidth().height(52.dp), enabled = enabled, shape = RoundedCornerShape(16.dp)) { Text(label) }
+
+@Composable private fun Ring(done: Int, total: Int, label: String) =
+    Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        val part = if (total == 0) 0f else done.toFloat() / total
+        Box(contentAlignment = Alignment.Center) {
+            CircularProgressIndicator(progress = { part }, modifier = Modifier.size(160.dp), strokeWidth = 12.dp, trackColor = Muted.copy(alpha = .15f))
+            Text("${(part * 100).toInt()}٪", color = Text, style = MaterialTheme.typography.headlineSmall)
+        }
+        Title(label)
+        Text("$done از $total", color = Muted)
+    }
+
+@Composable private fun Metric(label: String, value: Int, color: Color, modifier: Modifier = Modifier) = Column(
+    modifier.background(color.copy(alpha = .10f), RoundedCornerShape(16.dp)).padding(vertical = 14.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+    Text(value.toString(), color = color, style = MaterialTheme.typography.headlineSmall)
+    Text(label, color = Muted, style = MaterialTheme.typography.labelSmall)
+}
+
 @Composable
-private fun ChannelsPage(channels: List<String>, onChange: (List<String>) -> Unit) {
+private fun ChannelsPage(sources: List<String>, onChange: (List<String>) -> Unit) {
     var input by rememberSaveable { mutableStateOf("") }
+    val clipboard = LocalClipboardManager.current
     Screen {
         Panel {
-            OutlinedTextField(input, { input = it }, Modifier.fillMaxWidth(), label = { Text("آیدی یا لینک کانال (چندتایی هم می‌شود)") })
-            Button(enabled = input.isNotBlank(), modifier = Modifier.fillMaxWidth(), onClick = {
-                val added = input.split(Regex("[\\s,،]+")).mapNotNull(::normalizeChannel)
-                onChange((channels + added).distinctBy { it.lowercase() })
+            Title("افزودن کانال یا ساب‌لینک")
+            OutlinedTextField(input, { input = it }, Modifier.fillMaxWidth(), shape = RoundedCornerShape(16.dp), placeholder = { Text("@channel یا https://…") })
+            BigButton("افزودن", input.isNotBlank()) {
+                val added = input.split(Regex("[\\s،]+")).mapNotNull { normalizeSource(it.trimEnd(',')) }
+                onChange((sources + added).distinctBy { if (isSub(it)) it else it.lowercase() })
                 input = ""
-            }) { Text("افزودن") }
+            }
         }
-        channels.forEach { name ->
-            Panel {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text("@$name", color = Text, modifier = Modifier.weight(1f))
-                    TextButton(onClick = { onChange(channels - name) }) { Text("حذف", color = Bad) }
+        listOf("کانال‌های تلگرام" to sources.filterNot { isSub(it) }, "ساب‌لینک‌ها" to sources.filter { isSub(it) }).forEach { (title, list) ->
+            if (list.isNotEmpty()) Panel {
+                Title("$title (${list.size})")
+                list.forEach { name ->
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(if (isSub(name)) name else "@$name", color = Text, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                        TextButton(onClick = { onChange(sources - name) }) { Text("حذف", color = Bad) }
+                    }
                 }
             }
         }
-        if (channels.isEmpty()) Text("هنوز کانالی اضافه نشده است.", color = Muted)
+        if (sources.isNotEmpty()) TextButton(onClick = { clipboard.setText(AnnotatedString(sources.joinToString("\n"))) }, modifier = Modifier.fillMaxWidth()) { Text("کپی کل لیست (پشتیبان)") }
     }
 }
 
 @Composable
 private fun SettingsPage(value: SettingsState, onChange: (SettingsState) -> Unit) = Screen {
     Panel {
-        Stepper("تعداد از هر کانال", value.perChannelLimit, 5..100, 5) { onChange(value.copy(perChannelLimit = it)) }
-        Stepper("پردازش موازی", value.fetchWorkers, 1..16, 1) { onChange(value.copy(fetchWorkers = it)) }
-        Stepper("تعداد تلاش", value.attempts, 1..5, 1) { onChange(value.copy(attempts = it, minSuccess = value.minSuccess.coerceAtMost(it))) }
-        Stepper("حداقل موفقیت", value.minSuccess, 1..value.attempts, 1) { onChange(value.copy(minSuccess = it)) }
+        Title("دریافت")
+        Stepper("از هر کانال", "جدیدترین کانفیگ‌ها", value.perChannelLimit, 5..100, 5) { onChange(value.copy(perChannelLimit = it)) }
+        Stepper("از هر ساب‌لینک", "از ابتدای فهرست", value.perSubLimit, 5..500, 5) { onChange(value.copy(perSubLimit = it)) }
     }
     Panel {
+        Title("تست")
+        Stepper("تست هم‌زمان", "بیشتر یعنی سریع‌تر و سنگین‌تر", value.fetchWorkers, 1..16, 1) { onChange(value.copy(fetchWorkers = it)) }
+        Stepper("تعداد تلاش", "برای هر کانفیگ", value.attempts, 1..5, 1) { onChange(value.copy(attempts = it, minSuccess = value.minSuccess.coerceAtMost(it))) }
+        Stepper("حداقل موفقیت", "بیشتر یعنی سخت‌گیرتر", value.minSuccess, 1..value.attempts, 1) { onChange(value.copy(minSuccess = it)) }
+        Toggle("پیش‌فیلتر سریع TCP", value.tcpPrefilter) { onChange(value.copy(tcpPrefilter = it)) }
+        Toggle("تست کانفیگ‌ها", value.checkConfigs) { onChange(value.copy(checkConfigs = it)) }
+        Toggle("تست پروکسی تلگرام", value.checkProxies) { onChange(value.copy(checkProxies = it)) }
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            listOf("Google" to "https://www.gstatic.com/generate_204", "Cloudflare" to "https://cp.cloudflare.com/generate_204").forEach { (name, url) ->
+                FilterChip(selected = value.checkUrl == url, onClick = { onChange(value.copy(checkUrl = url)) }, label = { Text(name) })
+            }
+        }
         OutlinedTextField(value.checkUrl, { onChange(value.copy(checkUrl = it)) }, Modifier.fillMaxWidth(), label = { Text("آدرس تست") })
-        OutlinedTextField(value.tagPrefix, { onChange(value.copy(tagPrefix = it)) }, Modifier.fillMaxWidth(), label = { Text("متن نام کانفیگ") })
-        Toggle("بازنویسی نام کانفیگ", value.renameNames) { onChange(value.copy(renameNames = it)) }
-        Toggle("بررسی کانفیگ‌ها", value.checkConfigs) { onChange(value.copy(checkConfigs = it)) }
-        Toggle("بررسی پروکسی تلگرام", value.checkProxies) { onChange(value.copy(checkProxies = it)) }
     }
-    OutlinedButton(onClick = { onChange(SettingsState()) }, modifier = Modifier.fillMaxWidth()) { Text("بازگشت تنظیمات به پیش‌فرض") }
+    Panel {
+        Title("خروجی")
+        Toggle("تغییر نام کانفیگ‌ها", value.renameNames) { onChange(value.copy(renameNames = it)) }
+        OutlinedTextField(value.tagPrefix, { onChange(value.copy(tagPrefix = it)) }, Modifier.fillMaxWidth(), label = { Text("نام دلخواه") })
+    }
+    TextButton(onClick = { onChange(SettingsState()) }, modifier = Modifier.fillMaxWidth()) { Text("بازگشت به تنظیمات پیش‌فرض") }
 }
 
-@Composable private fun Stepper(label: String, value: Int, range: IntRange, by: Int, onChange: (Int) -> Unit) {
+@Composable private fun Stepper(label: String, hint: String, value: Int, range: IntRange, by: Int, onChange: (Int) -> Unit) {
     Row(verticalAlignment = Alignment.CenterVertically) {
-        Text(label, color = Text, modifier = Modifier.weight(1f))
-        TextButton(onClick = { onChange((value - by).coerceIn(range)) }) { Text("−") }
-        Text(value.toString(), color = Text)
-        TextButton(onClick = { onChange((value + by).coerceIn(range)) }) { Text("+") }
+        Column(Modifier.weight(1f)) {
+            Text(label, color = Text)
+            Text(hint, color = Muted, style = MaterialTheme.typography.bodySmall)
+        }
+        FilledTonalButton(onClick = { onChange((value - by).coerceIn(range)) }, contentPadding = PaddingValues(0.dp), modifier = Modifier.size(38.dp)) { Text("−") }
+        Text(value.toString(), color = Text, textAlign = TextAlign.Center, modifier = Modifier.width(44.dp))
+        FilledTonalButton(onClick = { onChange((value + by).coerceIn(range)) }, contentPadding = PaddingValues(0.dp), modifier = Modifier.size(38.dp)) { Text("+") }
     }
 }
 
 @Composable
-private fun OutputPage(rows: List<CheckResult>, file: File?, context: Context) {
+private fun OutputPage(rows: List<CheckResult>, context: Context) {
     val clipboard = LocalClipboardManager.current
-    val healthy = rows.filter { it.ok }
     LazyColumn(Modifier.fillMaxSize().padding(horizontal = 16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
         item {
-            Text("${healthy.size} سالم از ${rows.size} مورد", color = Muted)
-            if (healthy.isNotEmpty()) Button(modifier = Modifier.fillMaxWidth(), onClick = {
-                clipboard.setText(AnnotatedString(healthy.joinToString("\n") { it.item.raw }))
-            }) { Text("کپی همه سالم‌ها") }
-            if (file != null) OutlinedButton(onClick = { share(context, file) }, modifier = Modifier.fillMaxWidth()) { Text("اشتراک‌گذاری ${file.name}") }
+            if (rows.isEmpty()) Text("هنوز مورد سالمی نیست. از داشبورد دریافت و تست کنید.", color = Muted, modifier = Modifier.padding(24.dp))
+            else BigButton("کپی همه (${rows.size})") { clipboard.setText(AnnotatedString(rows.joinToString("\n") { it.item.raw })) }
         }
         items(rows) { row ->
             Panel {
-                Text("${row.item.protocol.uppercase()} • ${row.ping?.let { "$it ms" } ?: "ناموفق"}", color = if (row.ok) Good else Bad, fontWeight = FontWeight.Bold)
-                Text("${row.item.host}:${row.item.port} • @${row.item.source}", color = Muted, style = MaterialTheme.typography.bodySmall)
-                TextButton(onClick = { clipboard.setText(AnnotatedString(row.item.raw)) }) { Text("کپی") }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Title(row.item.protocol.uppercase())
+                        Text("${row.item.host}:${row.item.port}", color = Muted, maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodySmall)
+                    }
+                    Chip("${row.ping} ms", if ((row.ping ?: 0) < 600) Good else Color(0xFFD97706))
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (row.item.proxy) Button(onClick = {
+                        runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(row.item.raw))) }
+                    }, modifier = Modifier.weight(1f)) { Text("اتصال در تلگرام") }
+                    FilledTonalButton(onClick = { clipboard.setText(AnnotatedString(row.item.raw)) }, modifier = Modifier.weight(1f)) { Text("کپی") }
+                }
             }
         }
     }
-}
-
-@Composable private fun Panel(content: @Composable ColumnScope.() -> Unit) = Column(
-    Modifier.fillMaxWidth().background(Card, RoundedCornerShape(18.dp)).padding(16.dp),
-    verticalArrangement = Arrangement.spacedBy(10.dp), content = content,
-)
-
-@Composable private fun Metric(label: String, value: Int, color: Color, modifier: Modifier = Modifier) = Column(
-    modifier.background(Card, RoundedCornerShape(14.dp)).padding(vertical = 12.dp), horizontalAlignment = Alignment.CenterHorizontally,
-) {
-    Text(value.toString(), color = color, fontWeight = FontWeight.Black)
-    Text(label, color = Muted, style = MaterialTheme.typography.labelSmall)
 }
 
 @Composable private fun Toggle(label: String, checked: Boolean, onChange: (Boolean) -> Unit) {
@@ -348,26 +438,26 @@ private suspend fun collectAll(
     settings: SettingsState,
     update: (Int, Int, String) -> Unit,
 ): List<Candidate> = withContext(Dispatchers.IO) {
-    val channels = sources.map { it to settings.perChannelLimit }
+    val channels = sources.map { it to if (isSub(it)) settings.perSubLimit else settings.perChannelLimit }
     val found = ConcurrentHashMap<String, Candidate>()
     val gate = Semaphore(settings.fetchWorkers.coerceIn(1, 24))
     val completed = java.util.concurrent.atomic.AtomicInteger(0)
     coroutineScope { channels.map { (channel, limit) -> async {
         val msg = gate.withPermit { runCatching {
-            val conn = URL("https://t.me/s/$channel").openConnection() as HttpURLConnection
+            val conn = URL(if (isSub(channel)) channel else "https://t.me/s/$channel").openConnection() as HttpURLConnection
             conn.connectTimeout = 15000; conn.readTimeout = 15000
             conn.setRequestProperty("User-Agent", "Mozilla/5.0 DicodeConfigChecker/$VERSION")
-            val html = conn.inputStream.bufferedReader().use { it.readText() }.replace("&amp;", "&")
+            val html = conn.inputStream.bufferedReader().use { it.readText() }.let { if (isSub(channel)) decodeSub(it) else it.replace("&amp;", "&") }
             val regex = Regex("(?:vmess|vless|trojan|ss|ssr|snell|hysteria2|hy2|tuic)://[^\\s<>\\\"'`]+|(?:tg://(?:proxy|socks)|https://t\\.me/(?:proxy|socks))\\?[^\\s<>\\\"'`]+", RegexOption.IGNORE_CASE)
             var count = 0
-            regex.findAll(html).map { it.value.trimEnd(')', ']', '}', ',', '.', ';') }.toList().takeLast(limit).asReversed().forEach { raw ->
+            regex.findAll(html).map { it.value.trimEnd(')', ']', '}', ',', '.', ';') }.toList().let { all -> if (isSub(channel)) all.take(limit) else all.takeLast(limit).asReversed() }.forEach { raw ->
                 parseCandidate(raw, channel)?.let {
                     val key = if (it.protocol == "vmess") it.raw else it.raw.substringBefore('#')
                     if (found.putIfAbsent(key.lowercase(), it) == null) count++
                 }
             }
-            "@$channel | +$count | کل ${found.size}"
-        }.getOrElse { "@$channel | خطا: ${it.javaClass.simpleName}" } }
+            "${sourceName(channel)} | +$count | کل ${found.size}"
+        }.getOrElse { "${sourceName(channel)} | خطا: ${it.javaClass.simpleName}" } }
         update(completed.incrementAndGet(), channels.size, msg)
     } }.awaitAll() }
     found.values.toList()
@@ -388,6 +478,9 @@ private suspend fun testAll(items: List<Candidate>, settings: SettingsState, upd
 }
 
 private fun testCandidate(item: Candidate, settings: SettingsState): CheckResult {
+    if (settings.tcpPrefilter && !item.proxy && item.protocol !in listOf("hy2", "hysteria2", "tuic") &&
+        runCatching { Socket().use { it.connect(InetSocketAddress(item.host, item.port), 3500) } }.isFailure)
+        return CheckResult(item, false, null, "tcp", "tcp_failed")
     val samples = mutableListOf<Int>()
     var error = "unreachable"
     repeat(settings.attempts.coerceIn(1, 5)) {
@@ -507,6 +600,18 @@ private fun streamFromUri(uri: Uri): JSONObject {
     }
     return stream
 }
+
+private fun isSub(source: String) = source.startsWith("http://") || source.startsWith("https://")
+
+private fun sourceName(source: String) = if (isSub(source)) "ساب ${Uri.parse(source).host}" else "@$source"
+
+private fun normalizeSource(value: String): String? =
+    if (isSub(value) && Uri.parse(value).host !in listOf("t.me", "telegram.me")) value else normalizeChannel(value)
+
+private fun decodeSub(body: String): String = if ("://" in body) body else runCatching {
+    val clean = body.filterNot { it.isWhitespace() }.replace('-', '+').replace('_', '/').trimEnd('=')
+    String(Base64.decode(clean + "=".repeat((4 - clean.length % 4) % 4), Base64.DEFAULT))
+}.getOrDefault(body)
 
 private fun normalizeChannel(value: String): String? {
     val clean = value.trim().removePrefix("@").removePrefix("https://").removePrefix("http://").removePrefix("t.me/").removePrefix("s/").substringBefore('/')
