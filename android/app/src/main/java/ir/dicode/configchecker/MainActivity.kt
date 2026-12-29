@@ -14,7 +14,8 @@ import kotlinx.coroutines.delay
 import android.content.SharedPreferences
 import android.graphics.Typeface
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
+import android.widget.Toast
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalLayoutDirection
@@ -284,9 +285,12 @@ private fun DicodeApp() {
                             }
                         }
                         Page.Channels -> ChannelsPage(sources) { sources = it; prefs.edit().putString("channels", it.joinToString("\n")).apply() }
-                        Page.Settings -> SettingsPage(settings) { settings = it; saveSettings(prefs, it) }
-                        Page.Configs -> OutputPage(results.filter { it.ok && !it.item.proxy }, context)
-                        Page.Proxies -> OutputPage(results.filter { it.ok && it.item.proxy }, context)
+                        Page.Settings -> SettingsPage(settings) {
+                            settings = it; saveSettings(prefs, it)
+                            if (results.isNotEmpty()) files = writeOutputs(context.getExternalFilesDir(null)!!, results, it)
+                        }
+                        Page.Configs -> OutputPage(results.filter { it.ok && !it.item.proxy }, settings, context)
+                        Page.Proxies -> OutputPage(results.filter { it.ok && it.item.proxy }, settings, context)
                     }
                 }
             }
@@ -399,27 +403,32 @@ private fun SettingsPage(value: SettingsState, onChange: (SettingsState) -> Unit
 }
 
 @Composable
-private fun OutputPage(rows: List<CheckResult>, context: Context) {
+private fun OutputPage(rows: List<CheckResult>, settings: SettingsState, context: Context) {
     val clipboard = LocalClipboardManager.current
+    val names = rows.indices.map { "${settings.tagPrefix}-${it + 1}" }
+    val links = rows.mapIndexed { i, r -> if (settings.renameNames && !r.item.proxy) renameConfig(r.item.raw, names[i]) else r.item.raw }
     LazyColumn(Modifier.fillMaxSize().padding(horizontal = 16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
         item {
             if (rows.isEmpty()) Text("هنوز مورد سالمی نیست. از داشبورد دریافت و تست کنید.", color = Muted, modifier = Modifier.padding(24.dp))
-            else BigButton("کپی همه (${rows.size})") { clipboard.setText(AnnotatedString(rows.joinToString("\n") { it.item.raw })) }
+            else BigButton("کپی همه (${rows.size})") { clipboard.setText(AnnotatedString(links.joinToString("\n"))) }
         }
-        items(rows) { row ->
+        itemsIndexed(rows) { index, row ->
             Panel {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Column(Modifier.weight(1f)) {
                         Title(row.item.protocol.uppercase())
+                        if (settings.renameNames && !row.item.proxy) Text(names[index], color = Text, style = MaterialTheme.typography.bodySmall)
                         Text("${row.item.host}:${row.item.port}", color = Muted, maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodySmall)
                     }
                     Chip("${row.ping} ms", if ((row.ping ?: 0) < 600) Good else Color(0xFFD97706))
                 }
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     if (row.item.proxy) Button(onClick = {
-                        runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(row.item.raw))) }
+                        val link = row.item.raw.replaceFirst(Regex("^https?://t\\.me/", RegexOption.IGNORE_CASE), "tg://")
+                        runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(link))) }
+                            .onFailure { Toast.makeText(context, "برنامه تلگرام پیدا نشد", Toast.LENGTH_SHORT).show() }
                     }, modifier = Modifier.weight(1f)) { Text("اتصال در تلگرام") }
-                    FilledTonalButton(onClick = { clipboard.setText(AnnotatedString(row.item.raw)) }, modifier = Modifier.weight(1f)) { Text("کپی") }
+                    FilledTonalButton(onClick = { clipboard.setText(AnnotatedString(links[index])) }, modifier = Modifier.weight(1f)) { Text("کپی") }
                 }
             }
         }
@@ -629,7 +638,14 @@ private fun writeOutputs(root: File, results: List<CheckResult>, settings: Setti
     return listOf(file("sub.txt", configs.joinToString("\n")), file("proxy.txt", proxies.joinToString("\n")), file("sub_base64.txt", Base64.encodeToString(configs.joinToString("\n").toByteArray(), Base64.NO_WRAP)), file("proxy_base64.txt", Base64.encodeToString(proxies.joinToString("\n").toByteArray(), Base64.NO_WRAP)), file("report.json", report.toString(2)))
 }
 
-private fun renameConfig(raw: String, name: String): String = raw.substringBefore('#') + "#" + Uri.encode(name)
+private fun renameConfig(raw: String, name: String): String {
+    if (raw.startsWith("vmess://", true)) runCatching {
+        val body = raw.substring(8).substringBefore('#').replace('-', '+').replace('_', '/').trimEnd('=')
+        val json = JSONObject(String(Base64.decode(body + "=".repeat((4 - body.length % 4) % 4), Base64.DEFAULT))).put("ps", name)
+        return "vmess://" + Base64.encodeToString(json.toString().toByteArray(), Base64.NO_WRAP)
+    }
+    return raw.substringBefore('#') + "#" + Uri.encode(name)
+}
 
 private fun share(context: Context, file: File) {
     val uri = FileProvider.getUriForFile(context, "${context.packageName}.files", file)
