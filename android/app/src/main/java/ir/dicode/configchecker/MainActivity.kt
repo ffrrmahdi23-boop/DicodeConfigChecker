@@ -417,24 +417,24 @@ private fun OutputPage(rows: List<CheckResult>, settings: SettingsState, context
 
     @Composable fun ResultCard(index: Int) {
         val row = rows[index]
-            Panel {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Column(Modifier.weight(1f)) {
-                        Title(row.item.protocol.uppercase())
-                        if (settings.renameNames && !row.item.proxy) Text(names[index], color = Text, style = MaterialTheme.typography.bodySmall)
-                        Text("${row.item.host}:${row.item.port}", color = Muted, maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodySmall)
-                    }
-                    Chip("${row.ping} ms", if ((row.ping ?: 0) < 600) Good else Color(0xFFD97706))
+        Panel {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
+                    Title(row.item.protocol.uppercase())
+                    if (settings.renameNames && !row.item.proxy) Text(names[index], color = Text, style = MaterialTheme.typography.bodySmall)
+                    Text("${row.item.host}:${row.item.port}", color = Muted, maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodySmall)
                 }
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    if (row.item.proxy) Button(onClick = {
-                        val link = row.item.raw.replaceFirst(Regex("^https?://t\\.me/", RegexOption.IGNORE_CASE), "tg://")
-                        runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(link))) }
-                            .onFailure { Toast.makeText(context, "برنامه تلگرام پیدا نشد", Toast.LENGTH_SHORT).show() }
-                    }, modifier = Modifier.weight(1f)) { Text("اتصال در تلگرام") }
-                    FilledTonalButton(onClick = { clipboard.setText(AnnotatedString(links[index])) }, modifier = Modifier.weight(1f)) { Text("کپی") }
-                }
+                Chip("${row.ping} ms", if ((row.ping ?: 0) < 600) Good else Color(0xFFD97706))
             }
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (row.item.proxy) Button(onClick = {
+                    val link = row.item.raw.replaceFirst(Regex("^https?://t\\.me/", RegexOption.IGNORE_CASE), "tg://")
+                    runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(link))) }
+                        .onFailure { Toast.makeText(context, "برنامه تلگرام پیدا نشد", Toast.LENGTH_SHORT).show() }
+                }, modifier = Modifier.weight(1f)) { Text("اتصال در تلگرام") }
+                FilledTonalButton(onClick = { clipboard.setText(AnnotatedString(links[index])) }, modifier = Modifier.weight(1f)) { Text("کپی") }
+            }
+        }
     }
 
     LazyColumn(Modifier.fillMaxSize().padding(horizontal = 16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
