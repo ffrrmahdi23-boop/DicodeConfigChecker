@@ -63,13 +63,6 @@ class ConnectService : VpnService() {
         return START_NOT_STICKY
     }
 
-    // Two real requests per server; all must pass, ranked by the average (stable and fast)
-    private fun score(json: String): Int? = runCatching {
-        val a = Libv2ray.measureOutboundDelay(json, URL_TEST).toInt()
-        val b = Libv2ray.measureOutboundDelay(json, URL_TEST).toInt()
-        if (a < 0 || b < 0) null else (a + b) / 2
-    }.getOrNull()
-
     private suspend fun keepConnected(chosen: String?) {
         core?.stopLoop()
         if (tun == null) tun = Builder().setSession("Dicode").setMtu(1500)
@@ -84,38 +77,63 @@ class ConnectService : VpnService() {
         }).also { core = it }
         var first = chosen
         while (currentCoroutineContext().isActive) {
-            Tunnel.status = "در حال انتخاب بهترین سرور…"
+            // saved servers are already ordered by their test ping, so try them right away
             val all = Tunnel.saved(this).mapNotNull { parseCandidate(it, "") }.filter { it.xrayJson != null }
-            if (all.isEmpty()) error("سرور ذخیره‌شده‌ای نیست")
-            val ranked = all.filter { it.raw == first } + all.filter { it.raw != first }.take(12)
-                .mapNotNull { c -> currentCoroutineContext().ensureActive(); score(c.xrayJson!!)?.let { c to it } }
-                .sortedBy { it.second }.map { it.first }
+            val ordered = all.sortedByDescending { it.raw == first }
             first = null
-            for (server in ranked) {
+            var worked = false
+            var reason = "سرور ذخیره‌شده‌ای نیست"
+            for ((index, server) in ordered.withIndex()) {
                 currentCoroutineContext().ensureActive()
                 skip = false
-                val config = JSONObject(server.xrayJson!!).put("inbounds", JSONArray()
-                    .put(JSONObject("""{"tag":"tun","protocol":"tun","settings":{"name":"xray0","MTU":1500},"sniffing":{"enabled":true,"destOverride":["http","tls","quic"]}}"""))
-                    .put(JSONObject("""{"tag":"socks","listen":"127.0.0.1","port":$SOCKS,"protocol":"socks","settings":{"udp":false},"sniffing":{"enabled":true,"destOverride":["http","tls"]}}""")))
-                controller.startLoop(config.toString(), tun!!.fd)
+                Tunnel.ping = 0
                 Tunnel.server = "${server.protocol.uppercase()} • ${server.host}"
-                var bad = 0
-                var wait = 2
-                while (bad < 2 && !skip) {
-                    // sleeps in 1s steps; one light check per minute keeps battery use low
-                    var slept = 0
-                    while (slept < wait && !skip) { delay(1000); slept++ }
-                    if (skip) break
-                    val ms = runCatching { controller.measureDelay(URL_TEST).toInt() }.getOrDefault(-1)
-                    if (ms in 0..3000) {
-                        bad = 0; wait = 60; Tunnel.ping = ms; Tunnel.status = "متصل"
-                        notice("متصل • $ms ms")
-                    } else { bad++; wait = 5; Tunnel.status = "اتصال ضعیف، در حال بررسی…" }
-                }
+                Tunnel.status = "آزمایش سرور ${index + 1} از ${ordered.size}"
+                notice(Tunnel.status)
+                runCatching {
+                    controller.startLoop(fullConfig(server.xrayJson!!), tun!!.fd)
+                    delay(700)
+                    var bad = 0
+                    var connected = false
+                    while (!skip && bad < 2) {
+                        val check = runCatching { controller.measureDelay(URL_TEST).toInt() }
+                        val ms = check.getOrDefault(-1)
+                        if (ms in 0..4000) {
+                            bad = 0; connected = true; worked = true
+                            Tunnel.ping = ms; Tunnel.status = "متصل"
+                            notice("متصل • $ms ms")
+                        } else {
+                            reason = check.exceptionOrNull()?.message ?: "پاسخی نرسید"
+                            if (!connected) break
+                            bad++
+                            Tunnel.status = "اتصال ضعیف است"
+                        }
+                        // one light check per minute keeps battery use low
+                        var wait = if (bad == 0) 60 else 5
+                        while (wait > 0 && !skip) { delay(1000); wait-- }
+                    }
+                }.onFailure { if (it is CancellationException) throw it; reason = it.message ?: it.javaClass.simpleName }
                 controller.stopLoop()
             }
-            delay(30000)
+            if (!worked) {
+                disconnect("وصل نشد: ${reason.take(160)}")
+                return
+            }
         }
+    }
+
+    // DNS goes over HTTPS through the proxy, because many servers do not carry UDP
+    private fun fullConfig(base: String): String {
+        val config = JSONObject(base)
+        config.getJSONArray("outbounds").put(JSONObject("""{"tag":"dns-out","protocol":"dns"}"""))
+        return config
+            .put("stats", JSONObject())
+            .put("dns", JSONObject("""{"servers":["https://1.1.1.1/dns-query"]}"""))
+            .put("routing", JSONObject("""{"rules":[{"type":"field","inboundTag":["tun"],"port":"53","outboundTag":"dns-out"}]}"""))
+            .put("inbounds", JSONArray()
+                .put(JSONObject("""{"tag":"tun","protocol":"tun","settings":{"name":"xray0","MTU":1500},"sniffing":{"enabled":true,"destOverride":["http","tls","quic"]}}"""))
+                .put(JSONObject("""{"tag":"socks","listen":"127.0.0.1","port":$SOCKS,"protocol":"socks","settings":{"udp":false},"sniffing":{"enabled":true,"destOverride":["http","tls"]}}""")))
+            .toString()
     }
 
     private fun notice(text: String) {

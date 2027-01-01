@@ -84,9 +84,7 @@ private val Good = Color(0xFF16A34A)
 private val Bad = Color(0xFFEF4444)
 private const val DEFAULT_CHANNELS = "dicodeir\npersianvpnhub\nPrivateVPNs\nvmess_ir\nV2ray_Alpha\nDailyV2RY"
 
-private enum class Page(val title: String) {
-    Connect("اتصال"), Dashboard("داشبورد"), Settings("تنظیمات"), Channels("کانال‌ها"), Configs("کانفیگ‌ها"), Proxies("پروکسی‌ها")
-}
+private enum class Page(val title: String) { Dashboard("خانه"), Configs("سرورها"), Channels("منابع"), Settings("تنظیمات") }
 
 private data class SettingsState(
     val perChannelLimit: Int = 20,
@@ -204,24 +202,24 @@ private fun DicodeApp() {
                 containerColor = Bg,
                 contentWindowInsets = WindowInsets.safeDrawing,
                 topBar = {
-                    Row(Modifier.statusBarsPadding().fillMaxWidth().padding(horizontal = 20.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Row(Modifier.statusBarsPadding().fillMaxWidth().padding(horizontal = 24.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
                         Text(page.title, color = Text, style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
-                        Chip(if (vpn) "VPN روشن" else "VPN خاموش", if (vpn) Good else Muted)
                         IconButton(onClick = { dark = !dark; prefs.edit().putBoolean("dark", dark).apply() }) {
-                            Icon(painterResource(R.drawable.ic_theme), "تغییر تم", tint = Text)
+                            Icon(painterResource(R.drawable.ic_theme), "تغییر تم", tint = Muted)
                         }
                     }
                 },
                 bottomBar = {
-                    NavigationBar(containerColor = Card) {
+                    NavigationBar(containerColor = Bg, tonalElevation = 0.dp) {
                         Page.entries.forEach { item ->
                             val icon = when (item) {
-                                Page.Connect -> R.drawable.ic_nav_proxies; Page.Dashboard -> R.drawable.ic_nav_dashboard; Page.Settings -> R.drawable.ic_nav_settings
-                                Page.Channels -> R.drawable.ic_nav_channels; Page.Configs -> R.drawable.ic_nav_configs
-                                Page.Proxies -> R.drawable.ic_nav_proxies
+                                Page.Dashboard -> R.drawable.ic_nav_dashboard
+                                Page.Configs -> R.drawable.ic_nav_configs
+                                Page.Channels -> R.drawable.ic_nav_channels
+                                Page.Settings -> R.drawable.ic_nav_settings
                             }
                             NavigationBarItem(selected = page == item, onClick = { page = item },
-                                icon = { Icon(painterResource(icon), null) }, label = { Text(item.title, maxLines = 1) }, alwaysShowLabel = false)
+                                icon = { Icon(painterResource(icon), null) }, label = { Text(item.title) })
                         }
                     }
                 },
@@ -229,37 +227,23 @@ private fun DicodeApp() {
                 Box(Modifier.fillMaxSize().padding(padding)) {
                     when (page) {
                         Page.Dashboard -> Screen {
-                            if (error.isNotEmpty()) Panel { Text(error, color = Bad) }
-                            if (busy) {
-                                Panel {
-                                    Ring(done, total, if (testing) "در حال تست کانفیگ‌ها" else "در حال دریافت از منابع")
-                                    if (testing) Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                        Metric("سالم", good, Good, Modifier.weight(1f))
-                                        Metric("ناموفق", done - good, Bad, Modifier.weight(1f))
-                                    } else logs.takeLast(4).forEach { Text(it, color = Muted, style = MaterialTheme.typography.bodySmall) }
-                                    OutlinedButton(onClick = { job?.cancel() }, modifier = Modifier.fillMaxWidth()) { Text("توقف") }
-                                }
-                            } else if (results.isNotEmpty()) {
-                                Panel {
-                                    Title("تست تمام شد")
-                                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                        Metric("سالم", results.count { it.ok }, Good, Modifier.weight(1f))
-                                        Metric("ناموفق", results.count { !it.ok }, Bad, Modifier.weight(1f))
-                                        Metric("تست واقعی", results.count { it.tester == "core-http" }, Accent, Modifier.weight(1f))
-                                    }
-                                    BigButton("دیدن کانفیگ‌های سالم") { page = Page.Configs }
-                                    BigButton("دیدن پروکسی‌های سالم") { page = Page.Proxies }
-                                    files.firstOrNull()?.let { f -> OutlinedButton(onClick = { share(context, f) }, modifier = Modifier.fillMaxWidth()) { Text("اشتراک خروجی") } }
-                                    TextButton(onClick = { reset() }, modifier = Modifier.fillMaxWidth()) { Text("شروع از ابتدا") }
-                                }
-                            } else if (collected.isNotEmpty()) {
-                                Panel {
-                                    Title("${collected.size} مورد پیدا شد")
+                            ConnectHero()
+                            Panel {
+                                if (busy) {
+                                    Title(if (testing) "در حال تست سرورها" else "در حال دریافت")
+                                    LinearProgressIndicator(progress = { if (total == 0) 0f else done.toFloat() / total }, modifier = Modifier.fillMaxWidth())
+                                    Text(if (testing) "$done از $total • $good سالم" else "$done از $total منبع", color = Muted)
+                                    TextButton(onClick = { job?.cancel() }, modifier = Modifier.fillMaxWidth()) { Text("توقف", color = Bad) }
+                                } else if (results.isNotEmpty()) {
+                                    Title("${results.count { it.ok }} مورد سالم پیدا شد")
+                                    BigButton("دیدن نتیجه‌ها") { page = Page.Configs }
+                                    TextButton(onClick = { reset() }, modifier = Modifier.fillMaxWidth()) { Text("به‌روزرسانی دوباره") }
+                                } else if (collected.isNotEmpty()) {
+                                    Title("${collected.size} مورد دریافت شد")
                                     if (vpn) {
-                                        Text("برای تست دقیق، حالا VPN را قطع کنید.", color = Muted)
-                                        BigButton("قطع VPN") { disconnect() }
-                                    } else Text("VPN خاموش است؛ آماده‌ی تست.", color = Good)
-                                    BigButton("شروع تست", !vpn) {
+                                        Text("برای تست دقیق، اول VPN را خاموش کنید.", color = Muted)
+                                        BigButton("خاموش کردن VPN") { disconnect() }
+                                    } else BigButton("شروع تست") {
                                         testing = true
                                         run {
                                             results = testAll(collected, settings) { d, t, m -> step(d, t, m) }
@@ -268,35 +252,27 @@ private fun DicodeApp() {
                                             if (healthy.isNotEmpty()) Tunnel.save(context, healthy)
                                         }
                                     }
-                                    TextButton(onClick = { reset() }, modifier = Modifier.fillMaxWidth()) { Text("شروع از ابتدا") }
-                                }
-                            } else {
-                                Panel {
-                                    Title("دریافت کانفیگ‌ها")
-                                    Text("اول VPN را روشن کنید تا کانال‌ها و ساب‌لینک‌ها باز شوند.", color = Muted)
-                                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                        Metric("کانال", sources.count { !isSub(it) }, Accent, Modifier.weight(1f))
-                                        Metric("ساب‌لینک", sources.count { isSub(it) }, Accent, Modifier.weight(1f))
-                                    }
-                                    BigButton("شروع دریافت", sources.isNotEmpty()) {
+                                    TextButton(onClick = { reset() }, modifier = Modifier.fillMaxWidth()) { Text("انصراف") }
+                                } else {
+                                    Title("به‌روزرسانی سرورها")
+                                    Text("VPN را روشن کنید و سرورهای تازه بگیرید.", color = Muted)
+                                    FilledTonalButton(enabled = sources.isNotEmpty(), modifier = Modifier.fillMaxWidth(), onClick = {
                                         testing = false
                                         run {
                                             collected = collectAll(sources, settings) { d, t, m -> step(d, t, m) }
                                             if (collected.isEmpty()) error = "چیزی پیدا نشد. VPN و منابع را بررسی کنید."
                                         }
-                                    }
+                                    }) { Text("دریافت از ${sources.size} منبع") }
                                 }
-                                if (logs.isNotEmpty()) Panel { logs.forEach { Text(it, color = Muted, style = MaterialTheme.typography.bodySmall) } }
+                                if (error.isNotEmpty()) Text(error, color = Bad)
                             }
                         }
-                        Page.Connect -> ConnectPage()
+                        Page.Configs -> ServersPage(results.filter { it.ok }, settings, files.firstOrNull())
                         Page.Channels -> ChannelsPage(sources) { sources = it; prefs.edit().putString("channels", it.joinToString("\n")).apply() }
                         Page.Settings -> SettingsPage(settings) {
                             settings = it; saveSettings(prefs, it)
                             if (results.isNotEmpty()) files = writeOutputs(context.getExternalFilesDir(null)!!, results, it)
                         }
-                        Page.Configs -> OutputPage(results.filter { it.ok && !it.item.proxy }, settings, context)
-                        Page.Proxies -> OutputPage(results.filter { it.ok && it.item.proxy }, settings, context)
                     }
                 }
             }
@@ -304,41 +280,71 @@ private fun DicodeApp() {
     }
 }
 
+private fun startVpn(context: Context, action: String?, link: String?) {
+    context.startService(Intent(context, ConnectService::class.java).setAction(action).putExtra("link", link))
+}
+
 @Composable
-private fun ConnectPage() {
+private fun rememberConnector(): (String?) -> Unit {
     val context = LocalContext.current
-    var saved by remember { mutableStateOf(Tunnel.saved(context)) }
     var wanted by remember { mutableStateOf<String?>(null) }
-    fun send(action: String?, link: String? = null) {
-        context.startService(Intent(context, ConnectService::class.java).setAction(action).putExtra("link", link))
-    }
-    val permission = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { if (it.resultCode == Activity.RESULT_OK) send(null, wanted) }
-    fun connect(link: String?) {
+    val permission = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { if (it.resultCode == Activity.RESULT_OK) startVpn(context, null, wanted) }
+    return { link ->
         wanted = link
         val ask = VpnService.prepare(context)
-        if (ask != null) permission.launch(ask) else send(null, link)
+        if (ask != null) permission.launch(ask) else startVpn(context, null, link)
     }
-    Screen {
-        Panel {
-            Title(Tunnel.status)
-            if (Tunnel.server.isNotEmpty()) Text(Tunnel.server, color = Muted)
-            if (Tunnel.on && Tunnel.ping > 0) Chip("${Tunnel.ping} ms", if (Tunnel.ping < 600) Good else Color(0xFFD97706))
-            if (Tunnel.on) {
-                BigButton("قطع اتصال") { send(ConnectService.STOP) }
-                OutlinedButton(onClick = { send(ConnectService.NEXT) }, modifier = Modifier.fillMaxWidth()) { Text("رفتن به بهترین بعدی") }
-            } else BigButton("اتصال به بهترین سرور", saved.isNotEmpty()) { connect(null) }
+}
+
+@Composable
+private fun ConnectHero() {
+    val context = LocalContext.current
+    val connect = rememberConnector()
+    val ready = Tunnel.status == "متصل"
+    val color = if (ready) Good else if (Tunnel.on) Color(0xFFD97706) else Accent
+    Column(Modifier.fillMaxWidth().padding(vertical = 20.dp), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        Box(Modifier.size(180.dp).background(color.copy(alpha = .12f), CircleShape).padding(18.dp).background(color, CircleShape)
+            .clickable { if (Tunnel.on) startVpn(context, ConnectService.STOP, null) else connect(null) }, contentAlignment = Alignment.Center) {
+            Text(if (Tunnel.on) "قطع" else "اتصال", color = Color.White, style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
         }
-        if (saved.isEmpty()) Text("بعد از تست، سرورهای سالم خودکار اینجا ذخیره می‌شوند.", color = Muted)
-        else TextButton(onClick = { saved = emptyList(); Tunnel.save(context, saved) }, modifier = Modifier.fillMaxWidth()) { Text("پاک کردن همه (${saved.size})", color = Bad) }
-        saved.take(50).forEach { link ->
-            val server = remember(link) { parseCandidate(link, "") }
-            Panel {
-                Text("${server?.protocol?.uppercase()} • ${server?.host}", color = Text, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    FilledTonalButton(onClick = { connect(link) }) { Text("اتصال") }
-                    TextButton(onClick = { saved = saved - link; Tunnel.save(context, saved) }) { Text("حذف", color = Bad) }
+        Text(Tunnel.status, color = Text, textAlign = TextAlign.Center, style = MaterialTheme.typography.titleMedium)
+        if (Tunnel.server.isNotEmpty()) Text(Tunnel.server + if (Tunnel.ping > 0) "  •  ${Tunnel.ping} ms" else "", color = Muted)
+        if (Tunnel.on) TextButton(onClick = { startVpn(context, ConnectService.NEXT, null) }) { Text("سرور بعدی") }
+    }
+}
+
+@Composable
+private fun ServersPage(healthy: List<CheckResult>, settings: SettingsState, file: File?) {
+    val context = LocalContext.current
+    val connect = rememberConnector()
+    var tab by rememberSaveable { mutableIntStateOf(0) }
+    var saved by remember { mutableStateOf(Tunnel.saved(context)) }
+    Column(Modifier.fillMaxSize()) {
+        TabRow(selectedTabIndex = tab, containerColor = Bg) {
+            listOf("ذخیره‌شده", "کانفیگ", "پروکسی").forEachIndexed { i, label ->
+                Tab(selected = tab == i, onClick = { tab = i }, text = { Text(label) })
+            }
+        }
+        if (tab == 0) LazyColumn(Modifier.fillMaxSize().padding(horizontal = 16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            item {
+                if (saved.isEmpty()) Text("بعد از تست، سرورهای سالم اینجا می‌آیند.", color = Muted, modifier = Modifier.padding(24.dp))
+                else TextButton(onClick = { saved = emptyList(); Tunnel.save(context, saved) }) { Text("پاک کردن همه (${saved.size})", color = Bad) }
+            }
+            items(saved.size) { index ->
+                val link = saved[index]
+                val server = remember(link) { parseCandidate(link, "") }
+                Row(Modifier.fillMaxWidth().background(Card, RoundedCornerShape(16.dp)).clickable { connect(link) }.padding(start = 16.dp, end = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f).padding(vertical = 10.dp)) {
+                        Text(server?.protocol?.uppercase().orEmpty(), color = Text, fontWeight = FontWeight.Bold)
+                        Text(server?.host.orEmpty(), color = Muted, maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodySmall)
+                    }
+                    TextButton(onClick = { saved = saved - link; Tunnel.save(context, saved) }) { Text("حذف", color = Muted) }
                 }
             }
+        } else Column(Modifier.fillMaxSize()) {
+            if (tab == 1 && file != null) TextButton(onClick = { share(context, file) }, modifier = Modifier.padding(horizontal = 16.dp)) { Text("اشتراک فایل خروجی") }
+            OutputPage(healthy.filter { it.item.proxy == (tab == 2) }, settings, context)
         }
     }
 }
@@ -529,7 +535,7 @@ private suspend fun collectAll(
     val completed = java.util.concurrent.atomic.AtomicInteger(0)
     coroutineScope { channels.map { (channel, limit) -> async {
         val msg = gate.withPermit { runCatching {
-            val conn = URL(if (isSub(channel)) channel else "https://t.me/s/$channel").openConnection(if (Tunnel.on) Proxy(Proxy.Type.SOCKS, InetSocketAddress("127.0.0.1", ConnectService.SOCKS)) else Proxy.NO_PROXY) as HttpURLConnection
+            val conn = URL(if (isSub(channel)) channel else "https://t.me/s/$channel").openConnection(if (Tunnel.status == "متصل") Proxy(Proxy.Type.SOCKS, InetSocketAddress("127.0.0.1", ConnectService.SOCKS)) else Proxy.NO_PROXY) as HttpURLConnection
             conn.connectTimeout = 15000; conn.readTimeout = 15000
             conn.setRequestProperty("User-Agent", "Mozilla/5.0 DicodeConfigChecker/$VERSION")
             val html = conn.inputStream.bufferedReader().use { it.readText() }.let { if (isSub(channel)) decodeSub(it) else it.replace("&amp;", "&") }
