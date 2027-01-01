@@ -17,6 +17,20 @@ android {
         vectorDrawables.useSupportLibrary = true
     }
 
+    // Fixed signing key from GitHub Secrets, so a new build installs over the old one
+    val keystore = System.getenv("DICODE_KEYSTORE")
+    if (!keystore.isNullOrBlank()) {
+        val keyFile = rootProject.file("dicode.p12")
+        keyFile.writeBytes(java.util.Base64.getMimeDecoder().decode(keystore.trim()))
+        signingConfigs.getByName("debug") {
+            storeFile = keyFile
+            storeType = "pkcs12"
+            storePassword = System.getenv("DICODE_PASSWORD")?.trim()
+            keyAlias = "dicode"
+            keyPassword = System.getenv("DICODE_PASSWORD")?.trim()
+        }
+    }
+
     buildTypes {
         release {
             isMinifyEnabled = false
