@@ -1,3 +1,5 @@
+import java.util.Base64
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
@@ -21,7 +23,7 @@ android {
     val keystore = System.getenv("DICODE_KEYSTORE")
     if (!keystore.isNullOrBlank()) {
         val keyFile = rootProject.file("dicode.p12")
-        keyFile.writeBytes(java.util.Base64.getMimeDecoder().decode(keystore.trim()))
+        keyFile.writeBytes(Base64.getMimeDecoder().decode(keystore.trim()))
         signingConfigs.getByName("debug") {
             storeFile = keyFile
             storeType = "pkcs12"
