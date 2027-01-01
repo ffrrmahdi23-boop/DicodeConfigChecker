@@ -66,6 +66,7 @@ import org.json.JSONObject
 import java.io.File
 import java.net.HttpURLConnection
 import java.net.InetSocketAddress
+import java.net.Proxy
 import java.net.Socket
 import java.net.URL
 import java.net.URLDecoder
@@ -84,7 +85,7 @@ private val Bad = Color(0xFFEF4444)
 private const val DEFAULT_CHANNELS = "dicodeir\npersianvpnhub\nPrivateVPNs\nvmess_ir\nV2ray_Alpha\nDailyV2RY"
 
 private enum class Page(val title: String) {
-    Dashboard("داشبورد"), Settings("تنظیمات"), Channels("کانال‌ها"), Configs("کانفیگ‌ها"), Proxies("پروکسی‌ها")
+    Connect("اتصال"), Dashboard("داشبورد"), Settings("تنظیمات"), Channels("کانال‌ها"), Configs("کانفیگ‌ها"), Proxies("پروکسی‌ها")
 }
 
 private data class SettingsState(
@@ -101,7 +102,7 @@ private data class SettingsState(
     val tcpPrefilter: Boolean = true,
 )
 
-private data class Candidate(
+internal data class Candidate(
     val raw: String,
     val source: String,
     val protocol: String,
@@ -215,12 +216,12 @@ private fun DicodeApp() {
                     NavigationBar(containerColor = Card) {
                         Page.entries.forEach { item ->
                             val icon = when (item) {
-                                Page.Dashboard -> R.drawable.ic_nav_dashboard; Page.Settings -> R.drawable.ic_nav_settings
+                                Page.Connect -> R.drawable.ic_nav_proxies; Page.Dashboard -> R.drawable.ic_nav_dashboard; Page.Settings -> R.drawable.ic_nav_settings
                                 Page.Channels -> R.drawable.ic_nav_channels; Page.Configs -> R.drawable.ic_nav_configs
                                 Page.Proxies -> R.drawable.ic_nav_proxies
                             }
                             NavigationBarItem(selected = page == item, onClick = { page = item },
-                                icon = { Icon(painterResource(icon), null) }, label = { Text(item.title, maxLines = 1) })
+                                icon = { Icon(painterResource(icon), null) }, label = { Text(item.title, maxLines = 1) }, alwaysShowLabel = false)
                         }
                     }
                 },
@@ -263,6 +264,8 @@ private fun DicodeApp() {
                                         run {
                                             results = testAll(collected, settings) { d, t, m -> step(d, t, m) }
                                             files = writeOutputs(context.getExternalFilesDir(null)!!, results, settings)
+                                            val healthy = results.filter { it.ok && it.item.xrayJson != null }.map { it.item.raw }
+                                            if (healthy.isNotEmpty()) Tunnel.save(context, healthy)
                                         }
                                     }
                                     TextButton(onClick = { reset() }, modifier = Modifier.fillMaxWidth()) { Text("شروع از ابتدا") }
@@ -286,6 +289,7 @@ private fun DicodeApp() {
                                 if (logs.isNotEmpty()) Panel { logs.forEach { Text(it, color = Muted, style = MaterialTheme.typography.bodySmall) } }
                             }
                         }
+                        Page.Connect -> ConnectPage()
                         Page.Channels -> ChannelsPage(sources) { sources = it; prefs.edit().putString("channels", it.joinToString("\n")).apply() }
                         Page.Settings -> SettingsPage(settings) {
                             settings = it; saveSettings(prefs, it)
@@ -294,6 +298,45 @@ private fun DicodeApp() {
                         Page.Configs -> OutputPage(results.filter { it.ok && !it.item.proxy }, settings, context)
                         Page.Proxies -> OutputPage(results.filter { it.ok && it.item.proxy }, settings, context)
                     }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ConnectPage() {
+    val context = LocalContext.current
+    var saved by remember { mutableStateOf(Tunnel.saved(context)) }
+    var wanted by remember { mutableStateOf<String?>(null) }
+    fun send(action: String?, link: String? = null) {
+        context.startService(Intent(context, ConnectService::class.java).setAction(action).putExtra("link", link))
+    }
+    val permission = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { if (it.resultCode == Activity.RESULT_OK) send(null, wanted) }
+    fun connect(link: String?) {
+        wanted = link
+        val ask = VpnService.prepare(context)
+        if (ask != null) permission.launch(ask) else send(null, link)
+    }
+    Screen {
+        Panel {
+            Title(Tunnel.status)
+            if (Tunnel.server.isNotEmpty()) Text(Tunnel.server, color = Muted)
+            if (Tunnel.on && Tunnel.ping > 0) Chip("${Tunnel.ping} ms", if (Tunnel.ping < 600) Good else Color(0xFFD97706))
+            if (Tunnel.on) {
+                BigButton("قطع اتصال") { send(ConnectService.STOP) }
+                OutlinedButton(onClick = { send(ConnectService.NEXT) }, modifier = Modifier.fillMaxWidth()) { Text("رفتن به بهترین بعدی") }
+            } else BigButton("اتصال به بهترین سرور", saved.isNotEmpty()) { connect(null) }
+        }
+        if (saved.isEmpty()) Text("بعد از تست، سرورهای سالم خودکار اینجا ذخیره می‌شوند.", color = Muted)
+        else TextButton(onClick = { saved = emptyList(); Tunnel.save(context, saved) }, modifier = Modifier.fillMaxWidth()) { Text("پاک کردن همه (${saved.size})", color = Bad) }
+        saved.take(50).forEach { link ->
+            val server = remember(link) { parseCandidate(link, "") }
+            Panel {
+                Text("${server?.protocol?.uppercase()} • ${server?.host}", color = Text, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FilledTonalButton(onClick = { connect(link) }) { Text("اتصال") }
+                    TextButton(onClick = { saved = saved - link; Tunnel.save(context, saved) }) { Text("حذف", color = Bad) }
                 }
             }
         }
@@ -486,7 +529,7 @@ private suspend fun collectAll(
     val completed = java.util.concurrent.atomic.AtomicInteger(0)
     coroutineScope { channels.map { (channel, limit) -> async {
         val msg = gate.withPermit { runCatching {
-            val conn = URL(if (isSub(channel)) channel else "https://t.me/s/$channel").openConnection() as HttpURLConnection
+            val conn = URL(if (isSub(channel)) channel else "https://t.me/s/$channel").openConnection(if (Tunnel.on) Proxy(Proxy.Type.SOCKS, InetSocketAddress("127.0.0.1", ConnectService.SOCKS)) else Proxy.NO_PROXY) as HttpURLConnection
             conn.connectTimeout = 15000; conn.readTimeout = 15000
             conn.setRequestProperty("User-Agent", "Mozilla/5.0 DicodeConfigChecker/$VERSION")
             val html = conn.inputStream.bufferedReader().use { it.readText() }.let { if (isSub(channel)) decodeSub(it) else it.replace("&amp;", "&") }
@@ -541,7 +584,7 @@ private fun testCandidate(item: Candidate, settings: SettingsState): CheckResult
     return CheckResult(item, ok, if (ok) samples[samples.size / 2] else null, if (item.proxy) "telegram-tcp" else "core-http", if (ok) "" else error)
 }
 
-private fun parseCandidate(raw: String, source: String): Candidate? = runCatching {
+internal fun parseCandidate(raw: String, source: String): Candidate? = runCatching {
     val lower = raw.lowercase()
     if (lower.startsWith("tg://") || lower.startsWith("https://t.me/proxy") || lower.startsWith("https://t.me/socks")) {
         val uri = Uri.parse(raw)
