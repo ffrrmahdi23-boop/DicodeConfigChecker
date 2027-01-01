@@ -14,6 +14,8 @@ import kotlinx.coroutines.delay
 import android.content.SharedPreferences
 import android.graphics.Typeface
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import android.widget.Toast
 import androidx.compose.ui.graphics.Brush
@@ -407,12 +409,14 @@ private fun OutputPage(rows: List<CheckResult>, settings: SettingsState, context
     val clipboard = LocalClipboardManager.current
     val names = rows.indices.map { "${settings.tagPrefix}-${it + 1}" }
     val links = rows.mapIndexed { i, r -> if (settings.renameNames && !r.item.proxy) renameConfig(r.item.raw, names[i]) else r.item.raw }
-    LazyColumn(Modifier.fillMaxSize().padding(horizontal = 16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        item {
-            if (rows.isEmpty()) Text("هنوز مورد سالمی نیست. از داشبورد دریافت و تست کنید.", color = Muted, modifier = Modifier.padding(24.dp))
-            else BigButton("کپی همه (${rows.size})") { clipboard.setText(AnnotatedString(links.joinToString("\n"))) }
-        }
-        itemsIndexed(rows) { index, row ->
+    var mode by rememberSaveable { mutableIntStateOf(0) }
+    var open by rememberSaveable { mutableStateOf("") }
+    // rows arrive sorted by ping, so every group is sorted too; the best group comes first
+    val groups = rows.indices.groupBy { if (mode == 1) rows[it].item.source else rows[it].item.protocol.uppercase() }
+        .entries.sortedByDescending { it.value.size }
+
+    @Composable fun ResultCard(index: Int) {
+        val row = rows[index]
             Panel {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Column(Modifier.weight(1f)) {
@@ -431,6 +435,35 @@ private fun OutputPage(rows: List<CheckResult>, settings: SettingsState, context
                     FilledTonalButton(onClick = { clipboard.setText(AnnotatedString(links[index])) }, modifier = Modifier.weight(1f)) { Text("کپی") }
                 }
             }
+    }
+
+    LazyColumn(Modifier.fillMaxSize().padding(horizontal = 16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        item {
+            if (rows.isEmpty()) Text("هنوز مورد سالمی نیست. از داشبورد دریافت و تست کنید.", color = Muted, modifier = Modifier.padding(24.dp))
+            else {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    listOf("کمترین پینگ", "منبع‌ها", "نوع").forEachIndexed { i, label ->
+                        FilterChip(selected = mode == i, onClick = { mode = i; open = "" }, label = { Text(label) })
+                    }
+                }
+                BigButton("کپی همه (${rows.size})") { clipboard.setText(AnnotatedString(links.joinToString("\n"))) }
+            }
+        }
+        if (mode == 0) items(rows.size) { ResultCard(it) }
+        else groups.forEach { (key, list) ->
+            item(key = "group $key") {
+                Panel {
+                    Row(Modifier.fillMaxWidth().clickable { open = if (open == key) "" else key }, verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f)) {
+                            Title(if (mode == 2) key else if (isSub(key)) "${sourceName(key)} / ${Uri.parse(key).lastPathSegment.orEmpty()}" else "@$key")
+                            Text("${list.size} سالم • بهترین ${rows[list.first()].ping} ms", color = Muted, style = MaterialTheme.typography.bodySmall)
+                        }
+                        Text(if (open == key) "▲" else "▼", color = Muted)
+                    }
+                    if (open == key) FilledTonalButton(onClick = { clipboard.setText(AnnotatedString(list.joinToString("\n") { links[it] })) }, modifier = Modifier.fillMaxWidth()) { Text("کپی همه‌ی این پوشه") }
+                }
+            }
+            if (open == key) items(list.size) { ResultCard(list[it]) }
         }
     }
 }
@@ -461,15 +494,14 @@ private suspend fun collectAll(
             var count = 0
             regex.findAll(html).map { it.value.trimEnd(')', ']', '}', ',', '.', ';') }.toList().let { all -> if (isSub(channel)) all.take(limit) else all.takeLast(limit).asReversed() }.forEach { raw ->
                 parseCandidate(raw, channel)?.let {
-                    val key = if (it.protocol == "vmess") it.raw else it.raw.substringBefore('#')
-                    if (found.putIfAbsent(key.lowercase(), it) == null) count++
+                    if (found.putIfAbsent("$channel ${it.raw}", it) == null) count++
                 }
             }
             "${sourceName(channel)} | +$count | کل ${found.size}"
         }.getOrElse { "${sourceName(channel)} | خطا: ${it.javaClass.simpleName}" } }
         update(completed.incrementAndGet(), channels.size, msg)
     } }.awaitAll() }
-    found.values.toList()
+    found.values.sortedBy { sources.indexOf(it.source) }.distinctBy { identity(it) }
 }
 
 private suspend fun testAll(items: List<Candidate>, settings: SettingsState, update: (Int, Int, String) -> Unit): List<CheckResult> = withContext(Dispatchers.IO) {
@@ -609,6 +641,20 @@ private fun streamFromUri(uri: Uri): JSONObject {
     }
     return stream
 }
+
+// same server and credentials = duplicate, whatever the display name says
+private fun identity(c: Candidate): String = runCatching {
+    if (c.protocol == "vmess") {
+        val body = c.raw.substring(8).substringBefore('#').replace('-', '+').replace('_', '/').trimEnd('=')
+        val j = JSONObject(String(Base64.decode(body + "=".repeat((4 - body.length % 4) % 4), Base64.DEFAULT)))
+        "vmess|" + listOf("add", "port", "id", "net", "type", "host", "path", "tls", "sni").joinToString("|") { j.optString(it) }
+    } else {
+        val uri = Uri.parse(c.raw.substringBefore('#'))
+        val query = uri.encodedQuery.orEmpty().split('&').sorted().joinToString("&")
+        val start = if (c.proxy) c.protocol else "${c.protocol}|${uri.encodedAuthority}|${uri.encodedPath}"
+        "$start|$query"
+    }
+}.getOrDefault(c.raw)
 
 private fun isSub(source: String) = source.startsWith("http://") || source.startsWith("https://")
 
