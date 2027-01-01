@@ -213,6 +213,9 @@ jobs:
   android:
     needs: test
     runs-on: ubuntu-latest
+    env:
+      DICODE_KEYSTORE: ${{ secrets.DICODE_KEYSTORE }}
+      DICODE_PASSWORD: ${{ secrets.DICODE_PASSWORD }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-java@v4
